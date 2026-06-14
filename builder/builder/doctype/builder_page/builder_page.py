@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import copy
+import json
 import re
 from typing import Any
 
@@ -113,6 +114,7 @@ class BuilderPage(WebsiteGenerator):
 		meta_description: DF.SmallText | None
 		meta_image: DF.AttachImage | None
 		page_data_script: DF.Code | None
+		page_vars: DF.JSON | None
 		page_name: DF.Data | None
 		page_title: DF.Data | None
 		preview: DF.Data | None
@@ -289,7 +291,7 @@ class BuilderPage(WebsiteGenerator):
 		if context.preview and self.draft_blocks:
 			blocks = self.draft_blocks
 
-		content, style, fonts, has_dual_mode_image = get_block_html(blocks)
+		content, style, fonts, has_dual_mode_image, has_component_vars = get_block_html(blocks)
 
 		if self.dynamic_route or page_data or self.page_data_script:
 			context.no_cache = 1
@@ -319,6 +321,7 @@ class BuilderPage(WebsiteGenerator):
 		context.update(page_data)
 
 		self.set_style_and_script(context)
+		context.needs_reactivity = has_component_vars or bool(context.get("page_vars_script"))
 		self.set_meta_tags(context=context, page_data=page_data)
 		self.set_favicon(context)
 		self.set_language(context)
@@ -363,6 +366,10 @@ class BuilderPage(WebsiteGenerator):
 			context.setdefault("scripts", []).append(builder_settings.script_public_url)
 		if builder_settings.style:
 			context.setdefault("styles", []).append(builder_settings.style_public_url)
+
+		page_vars = frappe.parse_json(self.page_vars) if self.page_vars else {}
+		if page_vars_script := build_page_vars_script(page_vars):
+			context.page_vars_script = page_vars_script
 
 		client_scripts = self.get("client_scripts") or []
 		for script in client_scripts:
@@ -574,7 +581,7 @@ def get_block_data(
 	return block_data
 
 
-def get_block_html(blocks: str | list) -> tuple[str, str, dict, bool]:
+def get_block_html(blocks: str | list) -> tuple[str, str, dict, bool, bool]:
 	"""
 	Main entry point for converting blocks to HTML.
 
@@ -582,7 +589,7 @@ def get_block_html(blocks: str | list) -> tuple[str, str, dict, bool]:
 		blocks: JSON string or list of block dictionaries
 
 	#### Returns:
-		Tuple of (`html_content`, `css_styles`, `font_map`, `has_dual_mode_image`)
+		Tuple of (`html_content`, `css_styles`, `font_map`, `has_dual_mode_image`, `has_component_vars`)
 	"""
 	blocks = frappe.parse_json(blocks)
 	if not isinstance(blocks, list):
@@ -598,6 +605,7 @@ def get_block_html(blocks: str | list) -> tuple[str, str, dict, bool]:
 		"style_tag": style_tag,
 		"font_map": font_map,
 		"has_dual_mode_image": False,
+		"has_component_vars": False,
 		"standard_props_stack": {},  # prop_name -> list of prop_info
 		"global_script_tag": soup.new_tag("script"),
 		"used_block_scripts": set(),
@@ -606,23 +614,27 @@ def get_block_html(blocks: str | list) -> tuple[str, str, dict, bool]:
 	html_parts = []
 
 	for block in blocks:
-		block = extend_block_with_component(block)
+		block, component_id = extend_block_with_component(block)
 		props = process_block_props(block, None, shared_state["standard_props_stack"])
-		block_context = get_block_context(block, props)
+		block_context = get_block_context(block, props, component_id)
 
 		tag = build_tag(block, shared_state)
 		# Add global script to the top
 		tag.insert(0, shared_state["global_script_tag"])
 
 		html = wrap_html_with_context(str(tag), block_context)
+
 		cleanup_props_stack(props, shared_state["standard_props_stack"])
+
 		html_parts.append(html)
+		# print("".join(html_parts))
 
 	return (
 		"".join(html_parts),
 		str(style_tag),
 		font_map,
 		shared_state["has_dual_mode_image"],
+		shared_state["has_component_vars"],
 	)
 
 
@@ -669,7 +681,7 @@ def build_tag(
 	return tag
 
 
-def get_block_context(block: dict, props: dict) -> dict:
+def get_block_context(block: dict, props: dict, component_id: str | None) -> dict:
 	"""
 	Get the Jinja template context for a block.
 
@@ -681,6 +693,7 @@ def get_block_context(block: dict, props: dict) -> dict:
 
 	return {
 		"block_id": block.get("blockId"),
+		"component_id": component_id,
 		"all_props": all_props,
 		"passed_down_props": passed_down_props,
 	}
@@ -751,6 +764,8 @@ def get_dynamic_props_template(
 	"""Get a Jinja template reference for dynamic properties."""
 	if comes_from == "props":
 		key = jinja_safe_key(f"props.{prop_value}")
+	elif comes_from == "componentData":
+		key = jinja_safe_key(f"component.{prop_value}")
 	else:  # dataScript
 		if data_key:
 			base_key = extract_data_key(data_key)
@@ -899,9 +914,9 @@ def render_children(
 ):
 	"""Render (non-repeater) children."""
 	for child in block.get("children", []) or []:
-		child = extend_block_with_component(child)
+		child, component_id = extend_block_with_component(child)
 		child_props = process_block_props(child, data_key, state["standard_props_stack"])
-		child_context = get_block_context(child, child_props)
+		child_context = get_block_context(child, child_props, component_id)
 		child_context["visibility_key"] = get_visibility_condition_key(child, data_key)
 
 		child_tag = build_tag(child, state, data_key, ancestor_font=ancestor_font)
@@ -919,10 +934,10 @@ def render_repeater_children(
 	tag.append(f"{{% for {loop_info['loop_var']} in {loop_info['iterator_key']} %}}")
 
 	child = block.get("children")[0]
-	child = extend_block_with_component(child)
+	child, component_id = extend_block_with_component(child)
 
 	child_props = process_block_props(child, loop_info["data_key"], state["standard_props_stack"])
-	child_context = get_block_context(child, child_props)
+	child_context = get_block_context(child, child_props, component_id)
 
 	if block.get("dataKey", {}).get("comesFrom") == "props":
 		data_key_key = block.get("dataKey").get("key")
@@ -957,6 +972,13 @@ def get_loop_info(block: dict, data_key: dict | None, props_stack: dict) -> dict
 			safe_key = f"{safe_key}.items()"
 
 		return {"loop_var": loop_var, "iterator_key": safe_key, "data_key": data_key}
+
+	elif comes_from == "componentData":
+		return {
+			"loop_var": "component",
+			"iterator_key": jinja_safe_key(f"component.{iterator_key}"),
+			"data_key": data_key,
+		}
 
 	else:  # dataScript
 		if data_key:
@@ -1010,42 +1032,143 @@ def get_visibility_condition_key(block: dict, data_key: dict | None) -> str | No
 	# Get key based on source
 	if comes_from == "props":
 		return jinja_safe_key(f"props.{key}")
+	elif comes_from == "componentData":
+		return jinja_safe_key(f"component.{key}")
 	else:  # dataScript
 		if data_key:
 			return f"{extract_data_key(data_key)}.{key}"
 		return key
 
 
-def attach_client_script(tag: bs.Tag, block: dict, state: dict):
-	"""Attach client-side JavaScript to the block."""
-	script = block.get("blockClientScript")
-	if not script:
+def collect_client_scripts(block: dict) -> dict[str, dict]:
+	"""Collect component client scripts keyed by unique id."""
+	scripts = {}
+
+	for component_script in block.get("componentScripts") or []:
+		scripts[str(component_script["name"])] = {
+			"script": component_script["script"],
+			"type": component_script["type"],
+			"from": "component",
+		}
+
+	return scripts
+
+
+def append_global_client_script(state: dict, script_id: str, script: dict):
+	"""Register a client script in the shared global script tag (once per id)."""
+	if script_id in state["used_block_scripts"]:
 		return
 
-	# Generate unique identifier for the script
-	script_unique_id = block.get("blockId")
-	if block.get("isBlockClientScriptOverridden"):
-		script_unique_id = frappe.generate_hash(length=8)
-
-	# Add global function definition (only once)
-	if script_unique_id not in state["used_block_scripts"]:
+	if script["type"] == "JavaScript":
 		state["global_script_tag"].append(
-			f"function client_script_{script_unique_id}(props) {{{script}}}\n"
+			f"function client_script_{script_id}(component, component_data, props, vars) {{{script['script']}}}\n"
 		)
-		state["used_block_scripts"].add(script_unique_id)
+	else:
+		state["global_script_tag"].append(f"<style>{script['script']}</style>\n")
 
-	# Add data attribute for selecting this specific block
-	tag.attrs["data-block-uid"] = "{{ unique_hash }}"
+	state["used_block_scripts"].add(script_id)
 
-	# Add local script to call the function
-	local_script = state["soup"].new_tag("script")
-	local_script.string = (
-		f"(client_script_{script_unique_id}).call("
+
+def create_client_script_invocation(script_id: str, script: dict) -> str:
+	"""Return the inline invocation for a registered global client script."""
+	return (
+		f"(client_script_{script_id})("
 		f"document.querySelector('[data-block-uid=\"{{{{ unique_hash }}}}\"]'), "
-		f"{{{{ props | to_safe_json }}}}"
+		f"{{{{ component.component_data | to_safe_json }}}}, "
+		f"{{{{ props | to_safe_json }}}}, "
+		f"vars"
 		f");"
 	)
-	tag.append(local_script)
+
+
+def create_local_client_script_tag(
+	state: dict, script_id: str, script: dict, block_vars: dict | None = None
+) -> bs.Tag:
+	"""Create a per-block script or style tag that invokes the global client script."""
+	if script["type"] == "JavaScript":
+		script_tag = state["soup"].new_tag("script")
+		invocation = create_client_script_invocation(script_id, script)
+		if script.get("from") == "component":
+			script_tag.string = build_component_vars_fence(invocation, block_vars)
+		else:
+			script_tag.string = invocation
+		return script_tag
+
+	style_tag = state["soup"].new_tag("style")
+	style_tag.string = f'[data-block-uid="{{{{ unique_hash }}}}"] {{ {script["script"]} }}'
+	return style_tag
+
+
+REACTIVE_COMPONENT_VAR_TYPES = {"object", "array"}
+DEFAULT_COMPONENT_VAR_VALUES = {
+	"number": 0,
+	"string": "",
+	"boolean": False,
+	"object": {},
+	"array": [],
+}
+
+
+def get_component_var_initial_value(var_def: dict):
+	if "initialValue" in var_def and var_def["initialValue"] is not None:
+		return var_def["initialValue"]
+	return DEFAULT_COMPONENT_VAR_VALUES.get(var_def.get("type", "string"), "")
+
+
+def format_component_var_entry(name: str, var_def: dict) -> str:
+	var_type = var_def.get("type", "string")
+	initial_value = get_component_var_initial_value(var_def)
+	value_json = json.dumps(initial_value)
+	wrapper = "reactive" if var_type in REACTIVE_COMPONENT_VAR_TYPES else "ref"
+	return f"{name}: {wrapper}({value_json})"
+
+
+def build_component_vars_fence(invocation: str, block_vars: dict | None = None) -> str:
+	block_vars = block_vars or {}
+	entries = [format_component_var_entry(name, var_def) for name, var_def in block_vars.items()]
+	vars_body = ", ".join(entries)
+	return "\n".join(
+		[
+			"{",
+			f"  const vars = {{ {vars_body} }};",
+			f"  {invocation}",
+			"}",
+		]
+	)
+
+
+def build_page_vars_script(page_vars: dict | None = None) -> str:
+	page_vars = page_vars or {}
+	entries = [format_component_var_entry(name, var_def) for name, var_def in page_vars.items()]
+	if not entries:
+		return ""
+	vars_body = ", ".join(entries)
+	return f"const vars = {{ {vars_body} }};"
+
+
+def block_uses_reactive_vars(block: dict) -> bool:
+	block_vars = block.get("vars") or {}
+	if not block_vars:
+		return False
+	return any(script.get("type") == "JavaScript" for script in block.get("componentScripts") or [])
+
+
+def attach_client_script(tag: bs.Tag, block: dict, state: dict):
+	"""Attach client-side JavaScript to the block."""
+	scripts = collect_client_scripts(block)
+	if not scripts:
+		return
+
+	if block_uses_reactive_vars(block):
+		state["has_component_vars"] = True
+
+	tag.attrs["data-block-uid"] = "{{ unique_hash }}"
+	block_vars = block.get("vars")
+
+	for script_id, script in reversed(list(scripts.items())):
+		if script["type"] == "JavaScript":
+			append_global_client_script(state, script_id, script)
+		tag.append(create_local_client_script_tag(state, script_id, script, block_vars))
 
 
 def append_child_with_context(parent: bs.Tag, child: bs.Tag, context: dict):
@@ -1069,7 +1192,13 @@ def append_child_with_context(parent: bs.Tag, child: bs.Tag, context: dict):
 	if context.get("visibility_key"):
 		parent.append(f"{{% if {context['visibility_key']} %}}")
 
+	if context.get("component_id"):
+		parent.append(f"{{% with component = get_component_data('{context['component_id']}', props) %}}")
+
 	parent.append(child)
+
+	if context.get("component_id"):
+		parent.append("{% endwith %}")
 
 	if context.get("visibility_key"):
 		parent.append("{% endif %}")
@@ -1131,6 +1260,8 @@ def get_dynamic_value_key(dynamic_value_doc: dict, original_key: str, data_key: 
 
 	if comes_from == "props":
 		return jinja_safe_key(f"props.{original_key}")
+	elif comes_from == "componentData":
+		return jinja_safe_key(f"component.{original_key}")
 	else:  # dataScript
 		key = dynamic_value_doc.get("key")
 		if data_key:
@@ -1156,23 +1287,51 @@ def wrap_html_with_context(html: str, context: dict) -> str:
 	return html
 
 
-def extend_block_with_component(block: dict) -> dict:
+def extend_block_with_component(block: dict) -> tuple[dict, str | None]:
 	if not block.get("extendedFromComponent"):
-		return block
+		return block, None
 
+	component_id = block.get("extendedFromComponent")
 	component = frappe.get_cached_value(
 		"Builder Component",
-		block["extendedFromComponent"],
-		["block", "name"],
+		component_id,
+		["block", "name", "component_js", "component_css", "component_props", "component_vars"],
 		as_dict=True,
 	)
 
 	component_block = frappe.parse_json(component.block if component else "{}")
 	if component_block:
-		extend_block(component_block, block)
-		return component_block
+		if component.component_props:
+			component_block["props"] = frappe.parse_json(component.component_props) or {}
+		if component.component_vars:
+			component_block["vars"] = frappe.parse_json(component.component_vars) or {}
 
-	return block
+		extend_block(component_block, block)
+
+		component_scripts = []
+		if component.component_css:
+			component_scripts.append(
+				{
+					"name": f"{frappe.scrub(component.name)}_css",
+					"script": component.component_css,
+					"type": "CSS",
+				}
+			)
+		if component.component_js:
+			component_scripts.append(
+				{
+					"name": f"{frappe.scrub(component.name)}_js",
+					"script": component.component_js,
+					"type": "JavaScript",
+				}
+			)
+		if component_scripts:
+			component_block["componentScripts"] = component_scripts
+
+
+		return component_block, component_id
+
+	return block, None
 
 
 def wrap_with_media_query(style_string, device):
@@ -1329,10 +1488,6 @@ def extend_block(block, overridden_block):
 		block["props"] = {}
 	block["props"].update(overridden_block.get("props", {}))
 
-	if overridden_block.get("blockClientScript"):
-		block["blockClientScript"] = overridden_block.get("blockClientScript")
-		block["isBlockClientScriptOverridden"] = True
-
 	dataKey = overridden_block.get("dataKey", {})
 	if not block.get("dataKey"):
 		block["dataKey"] = {}
@@ -1361,6 +1516,7 @@ def extend_block(block, overridden_block):
 		else:
 			extended_children.append(overridden_child)
 	block["children"] = extended_children
+	print(block.get("extendedFromComponent"), "hello")
 	return block
 
 
@@ -1435,7 +1591,6 @@ def reset_block(block):
 	block["classes"] = []
 	block["dataKey"] = {}
 	block["props"] = {}
-	block["blockClientScript"] = None
 	block["dynamicValues"] = []
 	return block
 

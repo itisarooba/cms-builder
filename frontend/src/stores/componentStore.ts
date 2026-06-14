@@ -9,6 +9,27 @@ import { createDocumentResource, createResource, toast } from "frappe-ui";
 import { defineStore } from "pinia";
 import { markRaw } from "vue";
 
+export const COMPONENT_DATA_FRAGMENT_KEY = "__fragment__";
+
+export type ComponentDataStore = Record<string, Record<string, Record<string, any>>>;
+
+const componentDataRequestSeq = new Map<string, number>();
+
+function getComponentDataRequestKey(componentId: string, instanceKey: string) {
+	return `${componentId}::${instanceKey}`;
+}
+
+function parseJSONWithFallback<T>(value: T | string | undefined, fallback: T): T {
+	if (value === undefined || value === null || value === "") {
+		return fallback;
+	}
+	if (typeof value === "string") {
+		return JSON.parse(value || JSON.stringify(fallback)) as T;
+	}
+	return value as T;
+}
+
+
 const useComponentStore = defineStore("componentStore", {
 	state: () => ({
 		components: <BlockComponent[]>[],
@@ -16,6 +37,7 @@ const useComponentStore = defineStore("componentStore", {
 		componentDocMap: <Map<string, BuilderComponent>>new Map(),
 		fetchingComponent: new Set(),
 		selectedComponent: null as string | null,
+		componentData: <ComponentDataStore>{},
 	}),
 	actions: {
 		async editComponent(block?: Block | null, componentName?: string) {
@@ -27,10 +49,17 @@ const useComponentStore = defineStore("componentStore", {
 			await this.loadComponent(componentName);
 			const component = this.getComponent(componentName);
 			const componentBlock = this.getComponentBlock(componentName);
+			
+			// Fetch component data for preview when entering fragment mode
+			// const defaultProps = getComponentDefaultProps(componentBlock);
+			// this.setComponentData(componentName, defaultProps);
+			
 			const canvasStore = useCanvasStore();
 			canvasStore.editOnCanvas(
 				componentBlock,
-				(block: Block) => this.saveComponent(block, componentName),
+				(block: Block) => {
+					this.saveComponent(block, componentName)	
+				},
 				"Save Component",
 				component.component_name,
 				component.name,
@@ -39,10 +68,16 @@ const useComponentStore = defineStore("componentStore", {
 		},
 		saveComponent(block: Block, componentName: string) {
 			const pageStore = usePageStore();
+			const doc = this.getComponent(componentName);
 			return webComponent.setValue
 				.submit({
 					name: componentName,
 					block: getBlockObject(block),
+					component_props: doc?.component_props || {},
+					component_vars: doc?.component_vars || {},
+					component_data_script: doc?.component_data_script || "",
+					component_js: doc?.component_js || "",
+					component_css: doc?.component_css || "",
 				})
 				.then(async (data: BuilderComponent) => {
 					this.setComponentMap(data);
@@ -127,6 +162,8 @@ const useComponentStore = defineStore("componentStore", {
 			}
 		},
 		setComponentMap(componentDoc: BuilderComponent) {
+			componentDoc.component_props = parseJSONWithFallback(componentDoc.component_props, {});
+			componentDoc.component_vars = parseJSONWithFallback(componentDoc.component_vars, {});
 			this.componentDocMap.set(componentDoc.name, componentDoc);
 			this.componentMap.set(componentDoc.name, markRaw(getBlockInstance(componentDoc.block)));
 		},
@@ -194,6 +231,51 @@ const useComponentStore = defineStore("componentStore", {
 				}
 			}
 		},
+		getComponentInstanceData(componentId: string, blockId: string | null = null) {
+			const instanceKey = blockId ?? COMPONENT_DATA_FRAGMENT_KEY;
+			return this.componentData[componentId]?.[instanceKey] ?? {};
+		},
+		async setComponentData(componentId: string, props: Record<string, any> = {}, blockId: string | null = null) {
+			const instanceKey = blockId ?? COMPONENT_DATA_FRAGMENT_KEY;
+			const requestKey = getComponentDataRequestKey(componentId, instanceKey);
+			const requestSeq = (componentDataRequestSeq.get(requestKey) ?? 0) + 1;
+			componentDataRequestSeq.set(requestKey, requestSeq);
+
+			const isLatestRequest = () => componentDataRequestSeq.get(requestKey) === requestSeq;
+
+			return createResource({
+				url: "builder.api.get_component_data",
+				method: "GET",
+				params: {
+					component_name: componentId,
+					props: JSON.stringify(props),
+				},
+			})
+				.fetch()
+				.then((data: { [key: string]: any }) => {
+					if (!isLatestRequest()) {
+						return;
+					}
+					if (!this.componentData[componentId]) {
+						this.componentData[componentId] = {};
+					}
+					this.componentData[componentId][instanceKey] = data || {};
+				})
+				.catch((e: { message: string }) => {
+					if (!isLatestRequest()) {
+						return;
+					}
+					console.error("Failed to fetch component data:", e.message);
+					if (!this.componentData[componentId]) {
+						this.componentData[componentId] = {};
+					}
+					this.componentData[componentId][instanceKey] = {};
+				});
+		},
+		async deleteComponentData(componentId: string, blockId: string | null = null) {
+			const instanceKey = blockId ?? COMPONENT_DATA_FRAGMENT_KEY;
+			this.componentData[componentId][instanceKey] = {};
+		}
 	},
 });
 

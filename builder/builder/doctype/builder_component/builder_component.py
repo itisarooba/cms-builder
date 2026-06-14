@@ -23,7 +23,12 @@ class BuilderComponent(Document):
 		from frappe.types import DF
 
 		block: DF.JSON | None
+		component_props: DF.JSON | None
+		component_vars: DF.JSON | None
+		component_css: DF.Code | None
+		component_data_script: DF.Code | None
 		component_id: DF.Data | None
+		component_js: DF.Code | None
 		component_name: DF.Data | None
 		for_web_page: DF.Link | None
 	# end: auto-generated types
