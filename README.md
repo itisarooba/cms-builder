@@ -7,7 +7,7 @@
 
 <h1>Frappe Builder</h1>
 
-**Crafting Web Pages Made Effortless**
+**Crafting Web APP Pages Made Effortless**
 
 
 [![GitHub release (latest by date)](https://img.shields.io/github/v/release/frappe/builder)](https://github.com/frappe/builder/releases)
